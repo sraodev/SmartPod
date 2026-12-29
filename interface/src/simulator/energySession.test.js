@@ -1,10 +1,12 @@
 import {
+  DEFAULT_LIMITS,
   DEFAULT_TARIFF,
   SESSION_EVENT,
   SESSION_STATE,
   calculateCharge,
   formatDuration,
   simulateTick,
+  tickSession,
   transitionSession
 } from './energySession';
 
@@ -417,6 +419,70 @@ describe('energy session simulator', () => {
 
     expect(Number.isInteger(second.energyMilliWh)).toBe(true);
     expect(second.energyMilliWh).toBeGreaterThan(first.energyMilliWh);
+  });
+
+  describe('bounded sessions', () => {
+    const session = {
+      sessionState: SESSION_STATE.ACTIVE,
+      activeTariff: DEFAULT_TARIFF,
+      limits: DEFAULT_LIMITS,
+      elapsedSeconds: 0,
+      energyMilliWh: 0
+    };
+    const first = simulateTick(session);
+    const firstTotal = calculateCharge({
+      energyMilliWh: first.energyMilliWh,
+      activeSeconds: 1,
+      tariff: DEFAULT_TARIFF,
+      sessionStarted: true
+    }).totalMinor;
+
+    test.each([
+      [{ energyMilliWh: first.energyMilliWh }, 'Energy limit'],
+      [{ energyMilliWh: first.energyMilliWh - 1 }, 'Energy limit'],
+      [{ durationSeconds: 1 }, 'Duration limit'],
+      [{ estimatedAmountMinor: firstTotal }, 'Estimated amount limit'],
+      [{ estimatedAmountMinor: firstTotal - 1 }, 'Estimated amount limit'],
+      [{ durationSeconds: 1, estimatedAmountMinor: firstTotal }, 'Duration limit'],
+      [{ energyMilliWh: first.energyMilliWh, durationSeconds: 1, estimatedAmountMinor: firstTotal }, 'Energy limit']
+    ])('stops on the first complete sample for %j', (overrides, reason) => {
+      const reading = tickSession({ ...session, limits: { ...DEFAULT_LIMITS, ...overrides } });
+      expect(reading).toEqual({
+        sessionState: SESSION_STATE.STOPPING,
+        elapsedSeconds: 1,
+        energyMilliWh: first.energyMilliWh,
+        currentA: 0,
+        powerW: 0,
+        stopReason: reason
+      });
+    });
+
+    test('uses the session tariff and original milli-Wh even after reconnecting', () => {
+      const offline = {
+        ...session,
+        networkOnline: false,
+        draftTariff: { ...DEFAULT_TARIFF, fixedMinor: 5000 },
+        limits: { ...DEFAULT_LIMITS, estimatedAmountMinor: firstTotal + 1 }
+      };
+      const reading = tickSession(offline);
+      expect(reading).toEqual(first);
+      const online = { ...offline, ...reading, networkOnline: true };
+      expect(tickSession(online).stopReason).toBe('Estimated amount limit');
+      expect(online.activeTariff).toEqual(DEFAULT_TARIFF);
+    });
+
+    test.each([SESSION_STATE.STOPPING, SESSION_STATE.COMPLETED, SESSION_STATE.FAULTED])(
+      'ignores ticks while %s even when the next sample would hit all limits', sessionState => {
+        const stopped = Object.freeze({
+          ...session,
+          sessionState,
+          elapsedSeconds: 119,
+          energyMilliWh: 99999,
+          stopReason: 'Manual stop'
+        });
+        expect(tickSession(stopped)).toBeNull();
+      }
+    );
   });
 
   test('allows only declared session transitions', () => {

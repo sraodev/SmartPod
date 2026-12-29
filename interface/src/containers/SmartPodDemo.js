@@ -25,12 +25,15 @@ import StopIcon from '@material-ui/icons/Stop';
 import WarningIcon from '@material-ui/icons/Warning';
 
 import {
+  DEFAULT_LIMITS,
   DEFAULT_TARIFF,
   SESSION_EVENT,
   SESSION_STATE,
   calculateCharge,
   formatDuration,
-  simulateTick,
+  limitReason,
+  requestStop,
+  tickSession,
   transitionSession
 } from '../simulator/energySession';
 
@@ -285,6 +288,8 @@ const createInitialState = () => ({
   energyMilliWh: 0,
   elapsedSeconds: 0,
   networkOnline: true,
+  limits: DEFAULT_LIMITS,
+  stopReason: null,
   fault: null,
   samples: [0],
   draftTariff: { ...DEFAULT_TARIFF },
@@ -306,6 +311,17 @@ const money = (minor, currency = 'INR') => new Intl.NumberFormat('en-IN', {
   minimumFractionDigits: 2
 }).format(minor / 100);
 
+const initialLimit = draftTariff => limitReason({
+  energyMilliWh: 0,
+  elapsedSeconds: 0,
+  activeTariff: draftTariff,
+  limits: DEFAULT_LIMITS
+});
+
+const canStartSession = ({ networkOnline, sessionState, draftTariff }) => networkOnline &&
+  (sessionState === SESSION_STATE.AVAILABLE || sessionState === SESSION_STATE.COMPLETED) &&
+  !initialLimit(draftTariff);
+
 class SmartPodDemo extends Component {
   state = createInitialState();
 
@@ -318,13 +334,28 @@ class SmartPodDemo extends Component {
     clearTimeout(this.transitionTimer);
   }
 
+  componentDidUpdate(_previousProps, previous) {
+    if (previous.sessionState !== SESSION_STATE.STOPPING &&
+        this.state.sessionState === SESSION_STATE.STOPPING &&
+        this.state.stopReason !== 'Manual stop') {
+      this.finishStop();
+    }
+  }
+
+  finishStop = () => {
+    clearTimeout(this.transitionTimer);
+    this.transitionTimer = setTimeout(() => {
+      this.setState(state => state.sessionState === SESSION_STATE.STOPPING
+        ? { sessionState: transitionSession(state.sessionState, SESSION_EVENT.OUTPUT_OPENED) }
+        : null);
+    }, 450);
+  };
+
   tick = () => {
     this.setState(previous => {
-      if (previous.sessionState !== SESSION_STATE.ACTIVE) {
-        return null;
-      }
+      const reading = tickSession(previous);
+      if (!reading) return null;
 
-      const reading = simulateTick(previous);
       return {
         ...reading,
         samples: [...previous.samples, reading.powerW].slice(-36)
@@ -333,6 +364,8 @@ class SmartPodDemo extends Component {
   };
 
   startSession = () => {
+    if (!canStartSession(this.state)) return;
+    clearTimeout(this.transitionTimer);
     this.setState(previous => ({
       sessionState: transitionSession(previous.sessionState, SESSION_EVENT.START_REQUESTED),
       sessionStarted: true,
@@ -341,29 +374,23 @@ class SmartPodDemo extends Component {
       energyMilliWh: 0,
       elapsedSeconds: 0,
       fault: null,
+      stopReason: null,
       samples: [0],
-      activeTariff: { ...previous.draftTariff }
+      limits: Object.freeze({ ...DEFAULT_LIMITS }),
+      activeTariff: Object.freeze({ ...previous.draftTariff })
     }));
-    clearTimeout(this.transitionTimer);
     this.transitionTimer = setTimeout(() => {
-      this.setState(previous => previous.sessionState === SESSION_STATE.STARTING
-        ? { sessionState: transitionSession(previous.sessionState, SESSION_EVENT.OUTPUT_CONFIRMED) }
+      this.setState(state => state.sessionState === SESSION_STATE.STARTING && state.networkOnline
+        ? { sessionState: transitionSession(state.sessionState, SESSION_EVENT.OUTPUT_CONFIRMED) }
         : null);
     }, 650);
   };
 
   stopSession = () => {
-    this.setState(previous => ({
-      sessionState: transitionSession(previous.sessionState, SESSION_EVENT.STOP_REQUESTED),
-      currentA: 0,
-      powerW: 0
-    }));
-    clearTimeout(this.transitionTimer);
-    this.transitionTimer = setTimeout(() => {
-      this.setState(previous => previous.sessionState === SESSION_STATE.STOPPING
-        ? { sessionState: transitionSession(previous.sessionState, SESSION_EVENT.OUTPUT_OPENED) }
-        : null);
-    }, 450);
+    this.setState(previous => previous.sessionState === SESSION_STATE.ACTIVE
+      ? requestStop('Manual stop')
+      : null);
+    this.finishStop();
   };
 
   simulateFault = () => {
@@ -372,6 +399,7 @@ class SmartPodDemo extends Component {
       sessionState: transitionSession(previous.sessionState, SESSION_EVENT.FAULT_DETECTED),
       currentA: 0,
       powerW: 0,
+      stopReason: 'Thermal fault',
       fault: 'OVER_TEMPERATURE'
     }));
   };
@@ -453,7 +481,9 @@ class SmartPodDemo extends Component {
       fault,
       samples,
       draftTariff,
-      activeTariff
+      activeTariff,
+      limits,
+      stopReason
     } = this.state;
     const energyWh = energyMilliWh / 1000;
     const charge = calculateCharge({
@@ -464,10 +494,8 @@ class SmartPodDemo extends Component {
     });
     const active = sessionState === SESSION_STATE.ACTIVE;
     const transitioning = sessionState === SESSION_STATE.STARTING || sessionState === SESSION_STATE.STOPPING;
-    const canStart = networkOnline && (
-      sessionState === SESSION_STATE.AVAILABLE || sessionState === SESSION_STATE.COMPLETED
-    );
-    const canFault = active || sessionState === SESSION_STATE.STARTING;
+    const canStart = canStartSession(this.state);
+    const canFault = active || transitioning;
     const tariffLocked = active || transitioning;
 
     return (
@@ -492,6 +520,7 @@ class SmartPodDemo extends Component {
             {/* role="status" already implies polite, atomic announcements. */}
             <div className={classes.statusRow} role="status">
               <Chip color={fault ? 'secondary' : 'primary'} label={statusLabels[sessionState]} icon={fault ? <WarningIcon /> : <EvStationIcon />} />
+              {stopReason && <Chip variant="outlined" label={`Stop reason: ${stopReason}`} />}
               <Chip variant="outlined" label={networkOnline ? 'Gateway online' : 'Offline ledger active'} icon={!networkOnline ? <CloudOffIcon /> : undefined} />
               <Chip variant="outlined" label={active ? 'Contactor feedback: closed' : 'Contactor feedback: open'} />
               <Chip variant="outlined" label={sessionStarted ? 'Payment sandbox: authorized' : 'Payment: not requested'} />
@@ -503,12 +532,21 @@ class SmartPodDemo extends Component {
             <Grid item xs={12} sm={6} md={3}>{this.renderMetric('Live power', `${(powerW / 1000).toFixed(2)} kW`, `${currentA.toFixed(2)} A at ${voltageV} V`)}</Grid>
             <Grid item xs={12} sm={6} md={3}>{this.renderMetric('Session energy', `${(energyWh / 1000).toFixed(3)} kWh`, 'Monotonic simulated meter')}</Grid>
             <Grid item xs={12} sm={6} md={3}>{this.renderMetric('Running charge', money(charge.totalMinor, activeTariff.currency), sessionStarted ? 'Estimated until settlement' : 'Starts with authorization')}</Grid>
-            <Grid item xs={12} sm={6} md={3}>{this.renderMetric('Elapsed', formatDuration(elapsedSeconds), networkOnline ? 'Synchronized' : 'Continuing offline')}</Grid>
+            <Grid item xs={12} sm={6} md={3}>{this.renderMetric('Elapsed', formatDuration(elapsedSeconds), active && !networkOnline ? 'Continuing offline' : 'Active session time')}</Grid>
 
             <Grid item xs={12} md={8}>
               <Paper className={classes.panel} elevation={0}>
                 <Typography variant="h5" className={classes.sectionTitle}>Live energy session</Typography>
                 <Typography variant="body2" className={classes.sectionCopy}>Deterministic one-second samples; no cloud, GPIO, or real payment is used.</Typography>
+                <Typography variant="body2" className={classes.sectionCopy}>
+                  {sessionStarted ? 'Session limits' : 'Default limits'} · {limits.energyMilliWh / 1000000} kWh · {limits.durationSeconds} s · {money(limits.estimatedAmountMinor)} estimated total.
+                  Online or offline, the last one-second sample can cross a limit. The charge is an estimate.
+                </Typography>
+                {!tariffLocked && initialLimit(draftTariff) && (
+                  <Typography variant="body2" className={classes.note}>
+                    Reduce the session fee or tax. The starting estimate already reaches the amount limit.
+                  </Typography>
+                )}
                 {this.renderSparkline(samples)}
 
                 <div className={classes.sliderRow}>
@@ -551,7 +589,13 @@ class SmartPodDemo extends Component {
                       control={(
                         <Switch
                           checked={networkOnline}
-                          onChange={event => this.setState({ networkOnline: event.target.checked })}
+                          onChange={event => {
+                            const online = event.target.checked;
+                            if (!online && sessionState === SESSION_STATE.STARTING) {
+                              this.resetSimulator();
+                            }
+                            this.setState({ networkOnline: online });
+                          }}
                           color="primary"
                         />
                       )}
@@ -559,7 +603,7 @@ class SmartPodDemo extends Component {
                     />
                     {!networkOnline && (
                       <Typography variant="caption" display="block" className={classes.sectionCopy}>
-                        An active bounded session continues offline; a new paid session waits for authorization.
+                        Active sessions keep their limits. New sessions require a connection and a fresh start request.
                       </Typography>
                     )}
                   </Grid>

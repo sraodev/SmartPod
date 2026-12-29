@@ -121,6 +121,41 @@ export const simulateTick = ({
   };
 };
 
+export const DEFAULT_LIMITS = Object.freeze({
+  energyMilliWh: 100000,
+  durationSeconds: 120,
+  estimatedAmountMinor: 1000
+});
+
+export const limitReason = ({ energyMilliWh, elapsedSeconds, activeTariff, limits }) => {
+  // Stable tie order for limits reached on the same sample.
+  if (energyMilliWh >= limits.energyMilliWh) return 'Energy limit';
+  if (elapsedSeconds >= limits.durationSeconds) return 'Duration limit';
+
+  const charge = calculateCharge({
+    energyMilliWh,
+    activeSeconds: elapsedSeconds,
+    tariff: activeTariff,
+    sessionStarted: true
+  });
+  return charge.totalMinor >= limits.estimatedAmountMinor ? 'Estimated amount limit' : null;
+};
+
+export const requestStop = stopReason => ({
+  sessionState: transitionSession(SESSION_STATE.ACTIVE, SESSION_EVENT.STOP_REQUESTED),
+  currentA: 0,
+  powerW: 0,
+  stopReason
+});
+
+export const tickSession = session => {
+  if (session.sessionState !== SESSION_STATE.ACTIVE) return null;
+
+  const reading = simulateTick(session);
+  const reason = limitReason({ ...session, ...reading });
+  return reason ? { ...reading, ...requestStop(reason) } : reading;
+};
+
 export const formatDuration = totalSeconds => {
   const safeSeconds = nonNegativeSeconds(totalSeconds);
   const hours = Math.floor(safeSeconds / 3600);

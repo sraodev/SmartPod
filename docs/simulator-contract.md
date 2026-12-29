@@ -40,6 +40,34 @@ Repricing from the truncated 500 Wh would incorrectly give 1345. Examples use
 `payment_state: not_required`; completion is not settlement. The browser estimate must
 never be promoted to an authoritative future gateway/meter reading or receipt.
 
+## Browser session limits
+
+An online start snapshots the tariff and three fixed demo defaults for the entire
+session, including time spent online. Disconnecting during safety checks cancels
+the start. An active session keeps its counters through outages and reconnects.
+Going online never starts or resumes a stopped session. A new start requires an
+explicit request and connectivity.
+
+| Limit | Snapshot value | Display |
+| --- | ---: | ---: |
+| Energy | 100,000 milli-Wh | 0.1 kWh |
+| Active duration | 120 simulated seconds | 120 s |
+| Estimated total including fee and tax | 1,000 paise | ₹10.00 |
+
+The lab rejects a start if the fee including tax already reaches the amount limit.
+Each active tick records one full simulated second, rounds power to watts and
+adds `Math.round(powerW * 1000 / 3600)` milli-Wh. It checks the cumulative meter,
+active seconds and estimated total using the pricing rules above. Equality counts.
+Ties on the same sample resolve in that order. The last sample is retained in full,
+so energy or cost can exceed the threshold by up to one sample's increase. Duration
+stops at the whole-second boundary. Browser timers can run late. These estimates
+cannot guarantee a real-time monetary cutoff.
+
+A limit or manual stop immediately zeros simulated power and current and freezes
+the counters while the lab completes its stopping transition. A thermal fault can
+override a pending stop. Both controls work locally without waiting for a tick or
+network response. The reason persists until reset or a fresh start.
+
 ## State and actual-output mapping
 
 | Simulator state | Port state | Session state | Actual output |
@@ -76,8 +104,7 @@ The projection does not apply events, control output, clear faults, or authorize
 Without accompanying feedback **every event still projects `unknown`**. The state machine
 rejects all other event edges. A future gateway must enforce its own transition/fault
 policy; a snapshot mapping is not that policy. The UI network toggle is not a session
-event or feedback source, and must not imply stopped output or implement offline limits
-(issue #17).
+event or feedback source. The browser session enforces its limits independently.
 
 ## Fixtures and verification
 
