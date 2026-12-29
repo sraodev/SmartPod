@@ -1,6 +1,6 @@
 import React from 'react';
 import { render, unmountComponentAtNode } from 'react-dom';
-import { act } from 'react-dom/test-utils';
+import { act, Simulate } from 'react-dom/test-utils';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 
@@ -148,6 +148,111 @@ describe('SmartPodDemo', () => {
 
     expect(container.textContent).toContain('Session complete');
     expect(container.textContent).toContain('Contactor feedback: open');
+  });
+
+  const toggleNetwork = () => {
+    act(() => {
+      container.querySelector('input[type="checkbox"]').click();
+    });
+  };
+
+  const clickButton = label => {
+    act(() => {
+      findButton(container, label).click();
+    });
+  };
+
+  const advance = ms => {
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  };
+
+  test('cancels a pending start on disconnect and never closes on reconnect', () => {
+    clickButton('Start session');
+    toggleNetwork();
+    toggleNetwork();
+    advance(2000);
+    expect(container.textContent).toContain('Available');
+    expect(container.textContent).toContain('Contactor feedback: open');
+    expect(container.textContent).toContain('00:00:00');
+  });
+
+  test('rejects a starting fee at the amount limit and keeps the completed estimate', () => {
+    const fee = container.querySelector('#tariff-session-fee');
+    const changeFee = value => {
+      act(() => {
+        Simulate.change(fee, { target: { value } });
+      });
+    };
+    expect(container.textContent).toContain('0.1 kWh · 120 s · ₹10.00');
+    changeFee('10');
+    expect(findButton(container, 'Start session').disabled).toBe(true);
+    changeFee('8.47');
+    clickButton('Start session');
+    advance(1000);
+    expect(container.textContent).toContain('Stop reason: Estimated amount limit');
+    advance(500);
+    expect(container.textContent).toContain('Session complete');
+    expect(container.textContent).toContain('Estimated total₹10.01');
+    changeFee('0');
+    expect(container.textContent).toContain('₹8.47');
+    clickButton('Start session');
+    expect(container.textContent).not.toContain('Stop reason:');
+    expect(container.textContent).not.toContain('₹8.47');
+  });
+
+  test('lets a thermal fault override a pending automatic stop', () => {
+    clickButton('Start session');
+    advance(120000);
+    expect(container.textContent).toContain('Stop reason: Duration limit');
+    clickButton('Inject thermal fault');
+    advance(1000);
+    expect(container.textContent).toContain('Stop reason: Thermal fault');
+    expect(container.textContent).toContain('Faulted · output open');
+  });
+
+  test('requires an online start and keeps the offline limit stop after reconnecting', () => {
+    toggleNetwork();
+    expect(findButton(container, 'Start session').disabled).toBe(true);
+    toggleNetwork();
+    expect(container.textContent).toContain('Available');
+
+    clickButton('Start session');
+    advance(AFTER_START_TRANSITION_MS);
+    toggleNetwork();
+    advance(2000);
+    expect(container.textContent).toContain('Delivering energy');
+    expect(container.textContent).toContain('00:00:02');
+
+    advance(125000);
+    advance(500);
+    expect(container.textContent).toContain('Session complete');
+    expect(container.textContent).toContain('Stop reason: Duration limit');
+    expect(findButton(container, 'Start session').disabled).toBe(true);
+    toggleNetwork();
+    expect(findButton(container, 'Start session').disabled).toBe(false);
+    const completed = container.textContent;
+    advance(5000);
+    expect(container.textContent).toBe(completed);
+    expect(container.textContent).toContain('Contactor feedback: open');
+  });
+
+  test.each([
+    ['Stop safely', 'Manual stop'],
+    ['Inject thermal fault', 'Thermal fault']
+  ])('honors %s offline without another meter tick', (action, reason) => {
+    clickButton('Start session');
+    advance(1700);
+    toggleNetwork();
+    clickButton(action);
+    expect(container.textContent).toContain(`Stop reason: ${reason}`);
+    expect(container.textContent).toContain('0.00 kW');
+    advance(500);
+    expect(container.textContent).toContain('00:00:01');
+    const stopped = container.textContent;
+    advance(5000);
+    expect(container.textContent).toBe(stopped);
   });
 
   test('opens the simulated contactor when a thermal fault is injected', () => {
